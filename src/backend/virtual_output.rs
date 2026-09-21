@@ -17,7 +17,10 @@
 //!   frame produced damage. An idle compositor pays nothing: no busy loop.
 //! - No persistence, no UI, no networking. Exactly one virtual output.
 
-use std::{cell::RefCell, time::Duration};
+use std::{
+    cell::RefCell,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use cosmic_comp_config::output::comp::OutputConfig;
@@ -25,7 +28,7 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, ContextId, Offscreen, Renderer,
+            Bind, BufferType, ContextId, Offscreen, Renderer, buffer_dimensions, buffer_type,
             damage::{OutputDamageTracker, RenderOutputResult},
             gles::{GlesRenderbuffer, GlesTexture},
         },
@@ -40,7 +43,7 @@ use smithay::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     },
     utils::Transform,
-    wayland::presentation::Refresh,
+    wayland::{image_copy_capture::CaptureFailureReason, presentation::Refresh},
 };
 use tracing::{debug, error, info, warn};
 
@@ -51,6 +54,7 @@ use crate::{
         winit::WinitState,
     },
     state::State,
+    wayland::handlers::image_copy_capture::{FrameHolder, submit_buffer},
 };
 
 /// Environment variable gating the prototype. Unset/invalid => no virtual output.
@@ -299,7 +303,7 @@ impl WinitState {
 
         let result = render::render_output(
             None,
-            renderer,
+            &mut *renderer,
             &mut fb,
             &mut virtual_output.damage_tracker,
             if reallocate { 0 } else { 1 },
@@ -310,13 +314,18 @@ impl WinitState {
             screen_filter,
             &common.event_loop_handle,
         );
-        let RenderOutputResult { damage, states, .. } = result?;
+        let RenderOutputResult {
+            damage,
+            states,
+            sync,
+        } = result?;
         std::mem::drop(fb);
 
         common.send_frames(&output, None);
         common.update_primary_output(&output, &states);
         common.send_dmabuf_feedback(&output, &states, |_| None);
-        if damage.is_some() {
+        let had_damage = damage.is_some();
+        if had_damage {
             let mut output_presentation_feedback = common
                 .shell
                 .read()
@@ -332,6 +341,56 @@ impl WinitState {
                 0,
                 wp_presentation_feedback::Kind::Vsync,
             );
+        }
+        std::mem::drop(states);
+
+        // Serve pending image-copy-capture frames by blitting the just-rendered
+        // offscreen buffer into the client's SHM buffer. The output has a fixed
+        // size, so a mismatched client buffer is simply failed (no constraint
+        // tracking needed); dmabuf clients are failed too until direct rendering
+        // into client buffers is implemented (needs per-output element gathering).
+        let transform = output.current_transform();
+        let expected_size = mode.size.to_logical(1).to_buffer(1, Transform::Normal);
+        for (_session, frame) in output.take_pending_frames() {
+            let buffer = frame.buffer();
+            if buffer_dimensions(&buffer) != Some(expected_size) {
+                frame.fail(CaptureFailureReason::BufferConstraints);
+                continue;
+            }
+            if !matches!(buffer_type(&buffer), Some(BufferType::Shm)) {
+                warn!("Virtual output capture only supports SHM buffers for now");
+                frame.fail(CaptureFailureReason::Unknown);
+                continue;
+            }
+            // Re-bind our persistent renderbuffer as the blit source. The copy
+            // below is synchronous (memcpy before return), so no referenced
+            // buffers need to be retained.
+            let mut src = renderer.bind(rb).context("bind virtual capture source")?;
+            match submit_buffer(
+                frame,
+                &mut *renderer,
+                Some(&mut src),
+                transform,
+                damage.map(|v| v.as_slice()),
+                sync.clone(),
+                Vec::new(),
+            ) {
+                Ok(Some(data)) => data.send_success_when_ready(
+                    transform,
+                    &common.event_loop_handle,
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or(Duration::ZERO),
+                ),
+                Ok(None) => {} // success already sent (no damage: client keeps its frame),
+                Err(err) => warn!(?err, "Virtual output capture blit failed"),
+            }
+        }
+        std::mem::drop(sync);
+        // NOTE: `damage` (Option<&Vec>) is `Copy`, so an explicit drop would be a
+        // no-op; NLL ends its borrow here since it is not used below.
+
+        if had_damage {
             // Content is still changing (video, animation, cursor): keep the clock running.
             self.schedule_virtual_render(&output);
         } else {
