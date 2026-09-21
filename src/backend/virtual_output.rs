@@ -109,6 +109,26 @@ fn allocate_name(common: &Common, hint: Option<&str>) -> String {
         .expect("an unused virtual output name")
 }
 
+/// Just right of the rightmost output, or the origin when there is none.
+///
+/// Only the runtime path needs this. At startup the compositor lays unknown
+/// output sets out itself (`Config::read_outputs`) and overrides whatever we
+/// pick, but an output created later through the protocol is never part of such
+/// a pass, so its position is decided here.
+pub(crate) fn position_right_of_existing(common: &Common) -> (i32, i32) {
+    common
+        .shell
+        .read()
+        .outputs()
+        .map(|output| {
+            let location = output.current_location();
+            let width = output.current_mode().map(|mode| mode.size.w).unwrap_or(0);
+            (location.x + width, location.y)
+        })
+        .max_by_key(|(right, _)| *right)
+        .unwrap_or((0, 0))
+}
+
 /// The entry owning `output`, if this backend created it.
 pub(crate) fn find_virtual_output_mut<'a>(
     virtual_outputs: &'a mut [VirtualOutputState],
