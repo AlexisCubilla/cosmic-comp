@@ -541,12 +541,21 @@ impl Config {
                     primary.config_mut().xwayland_primary = true;
                 }
             }
-            // sort by connector name for a deterministic layout independent of hotplug order
+            // sort by connector name for a deterministic layout independent of hotplug order,
+            // but keep software-only outputs to the right of every physical one: a virtual
+            // output named e.g. `Virtual-1` sorts before `eDP-1` (byte order: 'V' < 'e') and
+            // would otherwise take the leftmost slot on first use, pushing the screen the
+            // user is actually looking at to the side.
             let mut sorted_outputs = outputs
                 .iter()
                 .filter(|o| o.mirroring().is_none())
                 .collect::<Vec<_>>();
-            sorted_outputs.sort_by_key(|o| o.name());
+            sorted_outputs.sort_by_key(|o| {
+                (
+                    crate::backend::virtual_output::is_virtual_output(o),
+                    o.name(),
+                )
+            });
             for output in sorted_outputs {
                 {
                     let mut config = output.config_mut();

@@ -65,13 +65,59 @@ use crate::{
     },
     config::ScreenFilter,
     shell::{CosmicMappedRenderElement, WorkspaceRenderElement},
-    state::{Common, State},
+    state::{BackendData, Common, State},
+    utils::prelude::OutputExt,
     wayland::handlers::image_copy_capture::{FrameHolder, submit_buffer},
 };
 
+/// Marker stored in an `Output`'s user data to tell software-only outputs apart from
+/// outputs backed by a real connector, without matching on names or make/model.
+struct VirtualOutputMarker;
+
+/// Whether this output is a software-only one created by this module.
+pub fn is_virtual_output(output: &Output) -> bool {
+    output.user_data().get::<VirtualOutputMarker>().is_some()
+}
+
 /// Environment variable gating the prototype. Unset/invalid => no virtual output.
 pub const VIRTUAL_OUTPUT_ENV: &str = "COSMIC_VIRTUAL_OUTPUT";
-const VIRTUAL_OUTPUT_NAME: &str = "Virtual-1";
+/// Prefix for auto-allocated names (`Virtual-1`, `Virtual-2`, ...). Clients may
+/// pass their own hint, the way `hyprctl output create headless <name>` does,
+/// with the numbered scheme as fallback (wlroots compositors name theirs
+/// `HEADLESS-N`).
+const VIRTUAL_OUTPUT_PREFIX: &str = "Virtual";
+
+/// The hint when it is free, otherwise the first unused `Virtual-N`.
+///
+/// The name is not cosmetic: `OutputsConfig` keys stored layout profiles by
+/// connector name (`cosmic-comp-config/src/output/comp.rs`), so a virtual output
+/// only gets its position back when its name is stable across sessions.
+fn allocate_name(common: &Common, hint: Option<&str>) -> String {
+    let taken = |name: &str| {
+        common
+            .shell
+            .read()
+            .outputs()
+            .any(|output| output.name() == name)
+    };
+    if let Some(hint) = hint.filter(|hint| !hint.is_empty() && !taken(hint)) {
+        return hint.to_string();
+    }
+    (1..)
+        .map(|n| format!("{VIRTUAL_OUTPUT_PREFIX}-{n}"))
+        .find(|name| !taken(name))
+        .expect("an unused virtual output name")
+}
+
+/// The entry owning `output`, if this backend created it.
+pub(crate) fn find_virtual_output_mut<'a>(
+    virtual_outputs: &'a mut [VirtualOutputState],
+    output: &Output,
+) -> Option<&'a mut VirtualOutputState> {
+    virtual_outputs
+        .iter_mut()
+        .find(|virt| virt.output == *output)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirtualMode {
@@ -109,23 +155,29 @@ pub fn parse_virtual_output_spec(spec: &str) -> Option<VirtualMode> {
 }
 
 /// Read and validate the prototype env var. `Ok(None)` means "feature disabled".
-fn read_env_spec() -> Result<Option<VirtualMode>> {
-    let spec = match std::env::var(VIRTUAL_OUTPUT_ENV) {
-        Ok(spec) => spec,
-        Err(_) => {
-            debug!("No {VIRTUAL_OUTPUT_ENV} set, skipping virtual output");
-            return Ok(None);
-        }
+/// Every mode requested through `COSMIC_VIRTUAL_OUTPUT`, comma separated
+/// (`1920x1080@60,1280x720`). Mutter takes a repeatable `--virtual-monitor` for
+/// the same reason: one virtual output is the common case, but the code path for
+/// several has to exist before a protocol can ask for them. Invalid entries are
+/// warned about and skipped; an unset variable yields no outputs at all.
+fn read_env_specs() -> Vec<VirtualMode> {
+    let Ok(value) = std::env::var(VIRTUAL_OUTPUT_ENV) else {
+        debug!("No {VIRTUAL_OUTPUT_ENV} set, skipping virtual outputs");
+        return Vec::new();
     };
-    match parse_virtual_output_spec(&spec) {
-        Some(mode) => Ok(Some(mode)),
-        None => {
-            warn!(
-                "Ignoring invalid {VIRTUAL_OUTPUT_ENV}={spec:?}, expected <width>x<height>[@<refresh_hz>]"
-            );
-            Ok(None)
-        }
-    }
+    value
+        .split(',')
+        .filter(|spec| !spec.trim().is_empty())
+        .filter_map(|spec| match parse_virtual_output_spec(spec) {
+            Some(mode) => Some(mode),
+            None => {
+                warn!(
+                    "Ignoring invalid {VIRTUAL_OUTPUT_ENV} entry {spec:?}, expected <width>x<height>[@<refresh_hz>]"
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 pub struct VirtualOutputState {
@@ -157,14 +209,19 @@ impl VirtualOutputState {
     /// Build and register a virtual output. Backend-agnostic: `Output` creation,
     /// mode setup, Wayland advertisement and workspace registration are identical
     /// everywhere. Only the position differs per backend (computed by the caller).
-    pub fn create(common: &mut Common, position: (i32, i32), spec: VirtualMode) -> Result<Self> {
+    pub fn create(
+        common: &mut Common,
+        name: String,
+        position: (i32, i32),
+        spec: VirtualMode,
+    ) -> Result<Self> {
         let output = Output::new(
-            VIRTUAL_OUTPUT_NAME.to_string(),
+            name.clone(),
             PhysicalProperties {
                 size: (0, 0).into(),
                 subpixel: Subpixel::Unknown,
                 make: "COSMIC".to_string(),
-                model: VIRTUAL_OUTPUT_NAME.to_string(),
+                model: name.clone(),
                 serial_number: "software".to_string(),
             },
         );
@@ -190,10 +247,12 @@ impl VirtualOutputState {
             })
         });
 
+        output.user_data().insert_if_missing(|| VirtualOutputMarker);
+
         let damage_tracker = OutputDamageTracker::from_output(&output);
         info!(
             "Creating virtual output {} ({}x{}@{}Hz at {:?})",
-            VIRTUAL_OUTPUT_NAME,
+            name,
             spec.width,
             spec.height,
             spec.refresh_mhz / 1000,
@@ -225,7 +284,7 @@ impl VirtualOutputState {
         if let Some(token) = self.timer_token {
             self.loop_handle.remove(token);
         }
-        info!("Destroying virtual output {}", VIRTUAL_OUTPUT_NAME);
+        info!("Destroying virtual output {}", self.output.name());
         common
             .output_configuration_state
             .remove_heads(std::iter::once(&self.output));
@@ -261,6 +320,16 @@ where
     WorkspaceRenderElement<R>: RenderElement<R>,
 {
     let output = virt.output.clone();
+
+    // A disabled output keeps its `Output` object but loses its current mode, so a
+    // frame still queued on the timer when the user runs `cosmic-randr disable`
+    // would reach the damage tracker and fail with Smithay's `OutputNoMode`.
+    // That is not an error: park instead. `schedule_render` re-arms the timer when
+    // the output is enabled again.
+    if !output.is_enabled() {
+        return Ok(false);
+    }
+
     let mode = output
         .current_mode()
         .context("virtual output has no mode")?;
@@ -376,56 +445,56 @@ where
     Ok(had_damage)
 }
 
-/// Frame-timer callback signature. Both backends use non-capturing functions so
-/// one shared arming primitive serves every owner — including `KmsGuard`, which
-/// only borrows the virtual state.
-type FrameCallback = fn(std::time::Instant, &mut (), &mut State) -> TimeoutAction;
-
-fn winit_frame_callback(_: std::time::Instant, _: &mut (), state: &mut State) -> TimeoutAction {
-    if let Some(virt) = state.backend.winit().virtual_output.as_mut() {
-        // Single-shot source removes itself; clear the token first so the
-        // render below may arm the next frame.
-        virt.timer_token = None;
-    }
-    if let Err(err) = state
-        .backend
-        .winit()
-        .render_virtual_output(&mut state.common)
-    {
-        error!(?err, "Failed to render virtual output frame.");
-    }
-    TimeoutAction::Drop
-}
-
-pub(crate) fn kms_frame_callback(
-    _: std::time::Instant,
-    _: &mut (),
-    state: &mut State,
-) -> TimeoutAction {
-    if let Some(virt) = state.backend.kms().virtual_output.as_mut() {
-        // Single-shot source removes itself; clear the token first so the
-        // render below may arm the next frame.
-        virt.timer_token = None;
-    }
-    if let Err(err) = state.backend.kms().render_virtual_output(&mut state.common) {
-        error!(?err, "Failed to render virtual output frame.");
-    }
-    TimeoutAction::Drop
-}
-
-/// Arm a single-shot frame timer if none is pending. Called on compositor render
-/// demand for the virtual output; cheap no-op otherwise.
-pub fn schedule_virtual_output(
-    virt: &mut VirtualOutputState,
-    output: &Output,
-    callback: FrameCallback,
-) {
-    if virt.output != *output || virt.timer_token.is_some() {
+/// Arm a single-shot frame timer for this output if none is pending.
+///
+/// Every virtual output drives its own frame loop, the way each headless output in
+/// wlroots owns its frame timer: there is no page flip to wake the compositor, so
+/// the timer is the clock. The callback closes over the `Output` so it can find its
+/// own entry again, which is what makes several virtual outputs possible.
+pub fn schedule_virtual_output(virt: &mut VirtualOutputState) {
+    if virt.timer_token.is_some() {
         return;
     }
-    let token = virt
-        .loop_handle
-        .insert_source(Timer::from_duration(virt.interval), callback);
+    let output = virt.output.clone();
+    let token = virt.loop_handle.insert_source(
+        Timer::from_duration(virt.interval),
+        move |_, _, state: &mut State| {
+            // Single-shot source removes itself; clear the token first so the
+            // render below may arm the next frame.
+            match &mut state.backend {
+                BackendData::Winit(winit) => {
+                    if let Some(virt) = find_virtual_output_mut(&mut winit.virtual_outputs, &output)
+                    {
+                        virt.timer_token = None;
+                    }
+                }
+                BackendData::Kms(kms) => {
+                    if let Some(virt) = find_virtual_output_mut(&mut kms.virtual_outputs, &output) {
+                        virt.timer_token = None;
+                    }
+                }
+                _ => {}
+            }
+
+            let result = if matches!(state.backend, BackendData::Winit(_)) {
+                state
+                    .backend
+                    .winit()
+                    .render_virtual_output(&mut state.common, &output)
+            } else if matches!(state.backend, BackendData::Kms(_)) {
+                state
+                    .backend
+                    .kms()
+                    .render_virtual_output(&mut state.common, &output)
+            } else {
+                Ok(())
+            };
+            if let Err(err) = result {
+                error!(?err, "Failed to render virtual output frame.");
+            }
+            TimeoutAction::Drop
+        },
+    );
     match token {
         Ok(token) => virt.timer_token = Some(token),
         Err(err) => warn!(?err, "Failed to arm virtual output frame timer"),
@@ -433,59 +502,106 @@ pub fn schedule_virtual_output(
 }
 
 impl WinitState {
-    /// Create the virtual output if `COSMIC_VIRTUAL_OUTPUT` is set. Must be called
-    /// after the winit backend (and its output) is fully initialized. No-op otherwise.
+    /// Create the virtual output requested by `COSMIC_VIRTUAL_OUTPUT`, if any.
+    /// Must be called after the winit backend (and its output) is initialized.
     pub fn maybe_create_virtual_output(&mut self, common: &mut Common) -> Result<()> {
-        let Some(spec) = read_env_spec()? else {
-            return Ok(());
-        };
-        if self.virtual_output.is_some() {
-            warn!("Virtual output already exists, ignoring duplicate create");
-            return Ok(());
-        }
-
-        // Position right of the winit window output.
+        // Position each one right of the previous, starting beside the window.
         let anchor_loc = self.output.current_location();
-        let anchor_w = self.output.current_mode().map(|m| m.size.w).unwrap_or(800);
-        let position = (anchor_loc.x + anchor_w, anchor_loc.y);
-
-        let virt = VirtualOutputState::create(common, position, spec)?;
-        let output = virt.output.clone();
-        self.virtual_output = Some(virt);
-        // Kick the first frame; the timer chain sustains itself while damage flows.
-        self.schedule_virtual_render(&output);
+        let mut x = anchor_loc.x + self.output.current_mode().map(|m| m.size.w).unwrap_or(800);
+        for spec in read_env_specs() {
+            self.create_virtual_output(common, spec, None, (x, anchor_loc.y))?;
+            x += spec.width;
+        }
         Ok(())
     }
 
-    /// Tear down the virtual output. Safe to call when none exists.
-    pub fn destroy_virtual_output(&mut self, common: &mut Common) {
-        if let Some(virt) = self.virtual_output.take() {
+    /// Create one virtual output and start its frame loop. Several may coexist,
+    /// each with its own timer. Returns the new `Output` so a caller (today the env
+    /// var, tomorrow a protocol request) can refer to it again.
+    pub fn create_virtual_output(
+        &mut self,
+        common: &mut Common,
+        spec: VirtualMode,
+        name_hint: Option<&str>,
+        position: (i32, i32),
+    ) -> Result<Output> {
+        let name = allocate_name(common, name_hint);
+        let virt = VirtualOutputState::create(common, name, position, spec)?;
+        let output = virt.output.clone();
+        self.virtual_outputs.push(virt);
+        // Kick the first frame; the timer chain sustains itself while damage flows.
+        self.schedule_virtual_render(&output);
+        Ok(output)
+    }
+
+    /// Tear down one virtual output. `false` when this backend does not own it.
+    pub fn destroy_virtual_output(&mut self, common: &mut Common, output: &Output) -> bool {
+        let Some(index) = self
+            .virtual_outputs
+            .iter()
+            .position(|virt| virt.output == *output)
+        else {
+            return false;
+        };
+        self.virtual_outputs.remove(index).destroy(common);
+        true
+    }
+
+    /// Tear down every virtual output (compositor shutdown).
+    pub fn destroy_virtual_outputs(&mut self, common: &mut Common) {
+        for virt in std::mem::take(&mut self.virtual_outputs) {
             virt.destroy(common);
         }
     }
 
-    /// Arm a single-shot frame timer if none is pending. Called on compositor
-    /// render demand for the virtual output; cheap no-op otherwise.
+    /// Arm a single-shot frame timer for `output` if none is pending. Cheap no-op
+    /// for physical outputs and for outputs this backend does not own.
     pub fn schedule_virtual_render(&mut self, output: &Output) {
-        let Some(virt) = self.virtual_output.as_mut() else {
-            return;
-        };
-        schedule_virtual_output(virt, output, winit_frame_callback);
+        if let Some(virt) = find_virtual_output_mut(&mut self.virtual_outputs, output) {
+            schedule_virtual_output(virt);
+        }
     }
 
-    /// Render one frame via the winit `GlowRenderer`, then re-arm iff damaged.
-    pub fn render_virtual_output(&mut self, common: &mut Common) -> Result<()> {
-        let output = self
-            .virtual_output
-            .as_ref()
-            .context("no virtual output")?
-            .output
-            .clone();
-        // Disjoint field borrows: renderer from the backend, state from the slot.
+    /// Render one frame of `output` via the winit `GlowRenderer`, then re-arm iff
+    /// damaged.
+    pub fn render_virtual_output(&mut self, common: &mut Common, output: &Output) -> Result<()> {
+        // Disjoint field borrows: renderer from the backend, state from the list.
         let renderer = self.backend.renderer();
-        let virt = self.virtual_output.as_mut().context("no virtual output")?;
-        if render_virtual_frame(renderer, virt, common)? {
-            self.schedule_virtual_render(&output);
+        let Some(virt) = find_virtual_output_mut(&mut self.virtual_outputs, output) else {
+            return Ok(());
+        };
+        let result = render_virtual_frame(renderer, virt, common);
+
+        // `WinitState::render_output` queries `buffer_age()` *before* `bind()`
+        // (`winit.rs`), which is only correct while the winit EGL window surface is
+        // still the current draw surface — upstream relies on the currency left by
+        // the previous frame. Rendering a virtual output offscreen makes the
+        // context current on a renderbuffer instead, so that query fails with
+        // `EGL_BAD_SURFACE`, returns `None` and silently degrades the nested window
+        // to a full repaint after every virtual frame. `Bind` is lazy for
+        // `GlesRenderer` (`gles/mod.rs`: the target only calls
+        // `make_current_with_surface` when a frame starts), so re-binding is not
+        // enough: restore the currency explicitly, here, where we broke it.
+        //
+        // SAFETY: both the surface and the context come from the same
+        // `WinitGraphicsBackend` and neither is moved or destroyed during the call;
+        // the raw pointer only sidesteps holding a shared and a mutable borrow of
+        // that backend at once.
+        let egl_surface: *const _ = self.backend.egl_surface();
+        if let Err(err) = unsafe {
+            self.backend
+                .renderer()
+                .egl_context()
+                .make_current_with_surface(&*egl_surface)
+        } {
+            warn!(
+                ?err,
+                "Failed to restore winit surface after a virtual frame"
+            );
+        }
+
+        if result? {
+            self.schedule_virtual_render(output);
         } else {
             // Parked: DEBUG (not TRACE) because upstream pins tracing
             // `max_level_debug`, which statically compiles out `trace!` call sites.
@@ -496,79 +612,95 @@ impl WinitState {
 }
 
 impl KmsState {
-    /// Create the virtual output if `COSMIC_VIRTUAL_OUTPUT` is set. Called at the
-    /// end of KMS backend init. No anchor output exists yet at that point (devices
-    /// enumerate asynchronously), so the output starts at the origin — position it
-    /// with `cosmic-randr position`. No-op when the variable is unset/invalid.
+    /// Create the virtual output requested by `COSMIC_VIRTUAL_OUTPUT`, if any.
+    /// Called at the end of KMS backend init.
     pub fn maybe_create_virtual_output(&mut self, common: &mut Common) -> Result<()> {
-        let Some(spec) = read_env_spec()? else {
-            return Ok(());
-        };
-        if self.virtual_output.is_some() {
-            warn!("Virtual output already exists, ignoring duplicate create");
-            return Ok(());
+        // Position is not decided here: with no stored profile the compositor lays
+        // unknown output sets out itself (`Config::read_outputs`), and software
+        // outputs are kept right of the physical ones by the sort in that function.
+        for spec in read_env_specs() {
+            self.create_virtual_output(common, spec, None, (0, 0))?;
         }
-
-        let virt = VirtualOutputState::create(common, (0, 0), spec)?;
-        let output = virt.output.clone();
-        self.virtual_output = Some(virt);
-        // Kick the first frame; the timer chain sustains itself while damage flows.
-        self.schedule_virtual_render(&output);
         Ok(())
     }
 
-    /// Arm a single-shot frame timer if none is pending. Called on compositor
-    /// render demand for the virtual output; cheap no-op otherwise.
-    pub fn schedule_virtual_render(&mut self, output: &Output) {
-        let Some(virt) = self.virtual_output.as_mut() else {
-            return;
-        };
-        schedule_virtual_output(virt, output, kms_frame_callback);
+    /// Create one virtual output and start its frame loop. See the winit twin.
+    pub fn create_virtual_output(
+        &mut self,
+        common: &mut Common,
+        spec: VirtualMode,
+        name_hint: Option<&str>,
+        position: (i32, i32),
+    ) -> Result<Output> {
+        let name = allocate_name(common, name_hint);
+        let virt = VirtualOutputState::create(common, name, position, spec)?;
+        let output = virt.output.clone();
+        self.virtual_outputs.push(virt);
+        self.schedule_virtual_render(&output);
+        Ok(output)
     }
 
-    /// Render one frame (primary GPU, llvmpipe fallback), then re-arm iff damaged.
-    /// Skips gracefully when no renderer exists yet (transient: KMS always grows
-    /// DRM devices right after init).
-    pub fn render_virtual_output(&mut self, common: &mut Common) -> Result<()> {
-        let output = self
-            .virtual_output
-            .as_ref()
-            .context("no virtual output")?
-            .output
-            .clone();
+    /// Tear down one virtual output. `false` when this backend does not own it.
+    pub fn destroy_virtual_output(&mut self, common: &mut Common, output: &Output) -> bool {
+        let Some(index) = self
+            .virtual_outputs
+            .iter()
+            .position(|virt| virt.output == *output)
+        else {
+            return false;
+        };
+        self.virtual_outputs.remove(index).destroy(common);
+        true
+    }
+
+    /// Tear down every virtual output (compositor shutdown).
+    pub fn destroy_virtual_outputs(&mut self, common: &mut Common) {
+        for virt in std::mem::take(&mut self.virtual_outputs) {
+            virt.destroy(common);
+        }
+    }
+
+    /// Arm a single-shot frame timer for `output` if none is pending.
+    pub fn schedule_virtual_render(&mut self, output: &Output) {
+        if let Some(virt) = find_virtual_output_mut(&mut self.virtual_outputs, output) {
+            schedule_virtual_output(virt);
+        }
+    }
+
+    /// Render one frame of `output` (primary GPU, llvmpipe fallback), then re-arm
+    /// iff damaged. Skips gracefully when no renderer exists yet (transient: KMS
+    /// always grows DRM devices right after init).
+    pub fn render_virtual_output(&mut self, common: &mut Common, output: &Output) -> Result<()> {
+        if find_virtual_output_mut(&mut self.virtual_outputs, output).is_none() {
+            return Ok(());
+        }
         // Copy the node out first: the `RwLockReadGuard` temporary would otherwise
         // live until the end of the `if let`, blocking the `&mut self` below.
         let primary_node = *self.primary_node.read().unwrap();
-        if let Some(node) = primary_node {
+        let had_damage = if let Some(node) = primary_node {
             let mut renderer = self
                 .api
                 .renderer(&node, &node, Fourcc::Abgr8888)
                 .context("virtual output GPU renderer")?;
-            // Disjoint borrows: `renderer` owns the `api` borrow, `virt` the slot.
-            let had_damage = render_virtual_frame(
-                &mut renderer,
-                self.virtual_output.as_mut().context("no virtual output")?,
-                common,
-            )?;
+            // Disjoint borrows: `renderer` owns the `api` borrow, the list the slot.
+            let virt = find_virtual_output_mut(&mut self.virtual_outputs, output)
+                .context("no such virtual output")?;
+            let had_damage = render_virtual_frame(&mut renderer, virt, common)?;
             std::mem::drop(renderer);
-            if had_damage {
-                self.schedule_virtual_render(&output);
-            } else {
-                debug!("virtual output frame had no damage, timer parked");
-            }
+            had_damage
         } else if let Some(renderer) = self.software_renderer.as_mut() {
-            let had_damage = render_virtual_frame(
-                renderer,
-                self.virtual_output.as_mut().context("no virtual output")?,
-                common,
-            )?;
-            if had_damage {
-                self.schedule_virtual_render(&output);
-            } else {
-                debug!("virtual output frame had no damage, timer parked");
-            }
+            let virt = find_virtual_output_mut(&mut self.virtual_outputs, output)
+                .context("no such virtual output")?;
+            render_virtual_frame(renderer, virt, common)?
         } else {
             warn!("No renderer available for virtual output frame, skipping");
+            return Ok(());
+        };
+
+        if had_damage {
+            self.schedule_virtual_render(output);
+        } else {
+            debug!("virtual output frame had no damage, timer parked");
         }
         Ok(())
     }

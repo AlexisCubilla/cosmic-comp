@@ -44,9 +44,9 @@ pub struct WinitState {
     pub(crate) output: Output,
     damage_tracker: OutputDamageTracker,
     pub(crate) screen_filter_state: ScreenFilterStorage,
-    // Software-only virtual output (prototype, see `super::virtual_output`).
-    // `None` unless `COSMIC_VIRTUAL_OUTPUT` is set: zero behavior change.
-    pub(crate) virtual_output: Option<super::virtual_output::VirtualOutputState>,
+    // Software-only virtual outputs (prototype, see `super::virtual_output`).
+    // Empty unless one is requested: zero behavior change.
+    pub(crate) virtual_outputs: Vec<super::virtual_output::VirtualOutputState>,
 }
 
 impl WinitState {
@@ -108,9 +108,7 @@ impl WinitState {
 
     pub fn all_outputs(&self) -> Vec<Output> {
         let mut outputs = vec![self.output.clone()];
-        if let Some(virtual_output) = &self.virtual_output {
-            outputs.push(virtual_output.output.clone());
-        }
+        outputs.extend(self.virtual_outputs.iter().map(|virt| virt.output.clone()));
         outputs
     }
 
@@ -136,8 +134,8 @@ impl WinitState {
 
     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
         self.screen_filter_state.filter = screen_filter.clone();
-        if let Some(virtual_output) = self.virtual_output.as_mut() {
-            virtual_output.set_screen_filter(screen_filter);
+        for virt in self.virtual_outputs.iter_mut() {
+            virt.set_screen_filter(screen_filter);
         }
         Ok(())
     }
@@ -215,12 +213,12 @@ pub fn init_backend(
                 }
                 PumpStatus::Exit(_) => {
                     let output = state.backend.winit().output.clone();
-                    // Tear down the virtual output first so its content migrates
-                    // to the winit output through the normal removal path.
+                    // Tear down the virtual outputs first so their content
+                    // migrates to the winit output through the normal removal path.
                     state
                         .backend
                         .winit()
-                        .destroy_virtual_output(&mut state.common);
+                        .destroy_virtual_outputs(&mut state.common);
                     state.common.remove_output(&output);
                     if let Some(token) = token.take() {
                         event_loop_handle.remove(token);
@@ -236,7 +234,7 @@ pub fn init_backend(
         output: output.clone(),
         damage_tracker: OutputDamageTracker::from_output(&output),
         screen_filter_state: ScreenFilterStorage::default(),
-        virtual_output: None,
+        virtual_outputs: Vec::new(),
     });
 
     state
