@@ -23,10 +23,11 @@ impl VirtualOutputHandler for State {
         height: i32,
         refresh_mhz: i32,
     ) -> Option<Output> {
-        let spec = VirtualMode {
-            width,
-            height,
-            refresh_mhz,
+        // Validated by the protocol already; checked again here so no caller can
+        // reach the backend with a mode it would refuse.
+        let Some(spec) = VirtualMode::new_checked(width, height, refresh_mhz) else {
+            warn!(width, height, refresh_mhz, "Refusing an out-of-range mode");
+            return None;
         };
         // Unlike the startup path, nothing re-lays the outputs out afterwards, so
         // the position is decided here: beside the rightmost output rather than on

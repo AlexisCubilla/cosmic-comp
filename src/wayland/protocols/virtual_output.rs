@@ -35,6 +35,7 @@ pub use generated::{
     zcosmic_virtual_output_v1::ZcosmicVirtualOutputV1,
 };
 
+use crate::backend::virtual_output::VirtualMode;
 use smithay::{
     output::{Output, WeakOutput},
     reexports::wayland_server::{
@@ -43,13 +44,6 @@ use smithay::{
     },
 };
 use std::sync::Mutex;
-
-/// Bounds for a requested mode. Generous on purpose: the compositor only needs
-/// to reject values that cannot describe a usable output.
-const MIN_DIMENSION: i32 = 1;
-const MAX_DIMENSION: i32 = 16384;
-const MIN_REFRESH_MHZ: i32 = 1_000;
-const MAX_REFRESH_MHZ: i32 = 1_000_000;
 
 pub trait VirtualOutputHandler {
     fn virtual_output_state(&mut self) -> &mut VirtualOutputManagerState;
@@ -154,10 +148,10 @@ where
             } => {
                 let obj = data_init.init(id, VirtualOutputData::default());
 
-                if !(MIN_DIMENSION..=MAX_DIMENSION).contains(&width)
-                    || !(MIN_DIMENSION..=MAX_DIMENSION).contains(&height)
-                    || !(MIN_REFRESH_MHZ..=MAX_REFRESH_MHZ).contains(&refresh)
-                {
+                // The backend owns the bounds, so a client cannot ask for a mode
+                // the environment path would refuse - a 1000 Hz output would mean a
+                // 1 ms render loop for as long as the client holds the object.
+                if VirtualMode::new_checked(width, height, refresh).is_none() {
                     obj.failed(FailureReason::InvalidMode);
                     return;
                 }

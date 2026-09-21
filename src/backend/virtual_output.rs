@@ -87,16 +87,27 @@ pub const VIRTUAL_OUTPUT_ENV: &str = "COSMIC_VIRTUAL_OUTPUT";
 /// `HEADLESS-N`).
 const VIRTUAL_OUTPUT_PREFIX: &str = "Virtual";
 
+/// Bounds for a requested mode, applied to every path that can ask for one.
+pub const MIN_WIDTH: i32 = 320;
+pub const MAX_WIDTH: i32 = 7680;
+pub const MIN_HEIGHT: i32 = 200;
+pub const MAX_HEIGHT: i32 = 4320;
+pub const MIN_REFRESH_MHZ: i32 = 30_000;
+pub const MAX_REFRESH_MHZ: i32 = 240_000;
+
 /// The hint when it is free, otherwise the first unused `Virtual-N`.
 ///
 /// The name is not cosmetic: `OutputsConfig` keys stored layout profiles by
 /// connector name (`cosmic-comp-config/src/output/comp.rs`), so a virtual output
 /// only gets its position back when its name is stable across sessions.
 fn allocate_name(common: &Common, hint: Option<&str>) -> String {
+    // Every head, not `shell.outputs()`: a disabled or mirrored output is dropped
+    // from the workspace sets (`LockedBackend::apply_config_for_outputs`), so
+    // checking there would hand out a name that another live `Output` already has -
+    // and stored configuration is looked up by name.
     let taken = |name: &str| {
         common
-            .shell
-            .read()
+            .output_configuration_state
             .outputs()
             .any(|output| output.name() == name)
     };
@@ -121,9 +132,12 @@ pub(crate) fn position_right_of_existing(common: &Common) -> (i32, i32) {
         .read()
         .outputs()
         .map(|output| {
-            let location = output.current_location();
-            let width = output.current_mode().map(|mode| mode.size.w).unwrap_or(0);
-            (location.x + width, location.y)
+            // `geometry()` is the global rectangle, with scale and transform already
+            // applied. Adding a mode's pixel width to a logical location instead
+            // leaves a gap the pointer cannot cross on a scaled output, or an
+            // overlap under a rotation.
+            let geometry = output.geometry();
+            (geometry.loc.x + geometry.size.w, geometry.loc.y)
         })
         .max_by_key(|(right, _)| *right)
         .unwrap_or((0, 0))
@@ -147,6 +161,24 @@ pub struct VirtualMode {
 }
 
 impl VirtualMode {
+    /// A mode the compositor is willing to drive, or `None`. Shared by the
+    /// environment variable and the protocol so a client cannot ask for something
+    /// the env path rejects - a 1000 Hz output means a 1 ms render loop, and a
+    /// 16384x16384 one asks for a gigabyte of offscreen buffer.
+    pub fn new_checked(width: i32, height: i32, refresh_mhz: i32) -> Option<Self> {
+        if !(MIN_WIDTH..=MAX_WIDTH).contains(&width)
+            || !(MIN_HEIGHT..=MAX_HEIGHT).contains(&height)
+            || !(MIN_REFRESH_MHZ..=MAX_REFRESH_MHZ).contains(&refresh_mhz)
+        {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            refresh_mhz,
+        })
+    }
+
     pub fn interval(&self) -> Duration {
         Duration::from_secs_f64(1000.0 / self.refresh_mhz as f64)
     }
@@ -161,17 +193,7 @@ pub fn parse_virtual_output_spec(spec: &str) -> Option<VirtualMode> {
     let (width, height) = dims.split_once('x')?;
     let width: i32 = width.trim().parse().ok()?;
     let height: i32 = height.trim().parse().ok()?;
-    if !(320..=7680).contains(&width) || !(200..=4320).contains(&height) {
-        return None;
-    }
-    if !(30..=240).contains(&refresh_hz) {
-        return None;
-    }
-    Some(VirtualMode {
-        width,
-        height,
-        refresh_mhz: refresh_hz * 1000,
-    })
+    VirtualMode::new_checked(width, height, refresh_hz.checked_mul(1000)?)
 }
 
 /// Read and validate the prototype env var. `Ok(None)` means "feature disabled".
@@ -282,6 +304,12 @@ impl VirtualOutputState {
         common
             .output_configuration_state
             .add_heads(std::iter::once(&output));
+        // `add_heads` only registers the head: the `wl_output` global is created by
+        // `update()`, and without it no client can bind the output at all. The
+        // startup path got away with it because unrelated events (config apply,
+        // hotplug, winit resize) call `update()` for their own reasons; an output
+        // created at runtime has no such event behind it.
+        common.output_configuration_state.update();
         common.add_output(&output);
         layer_map_for_output(&output).arrange();
 
@@ -308,6 +336,8 @@ impl VirtualOutputState {
         common
             .output_configuration_state
             .remove_heads(std::iter::once(&self.output));
+        // Symmetric to creation: `update()` withdraws the `wl_output` global.
+        common.output_configuration_state.update();
         common.remove_output(&self.output);
         // `framebuffer` and `damage_tracker` drop here; no Wayland objects leak
         // because removal above withdraws the `wl_output` global and migrates content.
@@ -343,10 +373,19 @@ where
 
     // A disabled output keeps its `Output` object but loses its current mode, so a
     // frame still queued on the timer when the user runs `cosmic-randr disable`
-    // would reach the damage tracker and fail with Smithay's `OutputNoMode`.
-    // That is not an error: park instead. `schedule_render` re-arms the timer when
-    // the output is enabled again.
+    // would reach the damage tracker and fail with Smithay's `OutputNoMode`. That
+    // is not an error: park instead.
+    //
+    // Pending capture frames cannot simply be left behind, though - a client whose
+    // output is disabled mid-capture would wait forever - so they are failed here.
+    //
+    // Re-arming on enable comes from `schedule_render`, which the KMS arm of
+    // `LockedBackend::apply_config_for_outputs` calls; the winit arm does not, so
+    // there a re-enabled output waits for the next damage that reaches it.
     if !output.is_enabled() {
+        for (_session, frame) in output.take_pending_frames() {
+            frame.fail(CaptureFailureReason::Stopped);
+        }
         return Ok(false);
     }
 
@@ -635,11 +674,14 @@ impl KmsState {
     /// Create the virtual output requested by `COSMIC_VIRTUAL_OUTPUT`, if any.
     /// Called at the end of KMS backend init.
     pub fn maybe_create_virtual_output(&mut self, common: &mut Common) -> Result<()> {
-        // Position is not decided here: with no stored profile the compositor lays
-        // unknown output sets out itself (`Config::read_outputs`), and software
-        // outputs are kept right of the physical ones by the sort in that function.
+        // `Config::read_outputs` lays unknown output sets out itself and keeps
+        // software outputs right of the physical ones, but at this point it has
+        // already run for this session: DRM devices enumerate asynchronously, so a
+        // later pass is what picks these up. Until then, place them side by side
+        // rather than stacking every one at the origin on top of the panel.
         for spec in read_env_specs() {
-            self.create_virtual_output(common, spec, None, (0, 0))?;
+            let position = position_right_of_existing(common);
+            self.create_virtual_output(common, spec, None, position)?;
         }
         Ok(())
     }
