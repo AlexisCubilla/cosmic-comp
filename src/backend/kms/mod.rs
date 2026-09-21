@@ -83,6 +83,9 @@ pub struct KmsState {
 
     pub syncobj_state: Option<DrmSyncobjState>,
     pub dmabuf_global: Option<DmabufGlobal>,
+    // Software-only virtual output (prototype, see `super::virtual_output`).
+    // `None` unless `COSMIC_VIRTUAL_OUTPUT` is set: zero behavior change.
+    pub(crate) virtual_output: Option<super::virtual_output::VirtualOutputState>,
 }
 
 pub struct KmsGuard<'a> {
@@ -90,6 +93,8 @@ pub struct KmsGuard<'a> {
     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
     api: &'a mut GpuManager<GbmGlowBackend<DrmDeviceFd>>,
     session: &'a LibSeatSession,
+    // Borrowed from `KmsState`: software-only virtual output, if any.
+    virtual_output: Option<&'a mut super::virtual_output::VirtualOutputState>,
 }
 
 pub fn init_backend(
@@ -141,6 +146,7 @@ pub fn init_backend(
 
         syncobj_state: None,
         dmabuf_global: None,
+        virtual_output: None,
     });
 
     // manually add already present gpus
@@ -186,6 +192,15 @@ pub fn init_backend(
         state.launch_xwayland(primary);
     } else {
         state.notify_ready();
+    }
+
+    // Software-only virtual output prototype (no-op unless COSMIC_VIRTUAL_OUTPUT is set).
+    if let Err(err) = state
+        .backend
+        .kms()
+        .maybe_create_virtual_output(&mut state.common)
+    {
+        error!("Failed to create virtual output: {err:?}");
     }
 
     Ok(())
@@ -718,6 +733,9 @@ impl KmsState {
         {
             surface.schedule_render();
         }
+        // Software-only virtual outputs have no surface; they run on their own
+        // frame timer instead (see `super::virtual_output`).
+        self.schedule_virtual_render(output);
     }
 
     pub fn target_node_for_output(&self, output: &Output) -> Option<DrmNode> {
@@ -733,6 +751,9 @@ impl KmsState {
             for surface in device.inner.surfaces.values_mut() {
                 surface.set_screen_filter(screen_filter.clone());
             }
+        }
+        if let Some(virtual_output) = self.virtual_output.as_mut() {
+            virtual_output.set_screen_filter(screen_filter);
         }
 
         // We don't expect this to fail in a meaningful way.
@@ -808,6 +829,7 @@ impl KmsState {
             primary_node: self.primary_node.clone(),
             api: &mut self.api,
             session: &self.session,
+            virtual_output: self.virtual_output.as_mut(),
         }
     }
 }
@@ -821,6 +843,15 @@ impl KmsGuard<'_> {
             .filter(|s| s.output == *output || s.output.mirroring().is_some_and(|o| &o == output))
         {
             surface.schedule_render();
+        }
+        // The guard borrows the software-only virtual output from `KmsState`;
+        // it has no surface and runs on its own frame timer instead.
+        if let Some(virtual_output) = self.virtual_output.as_deref_mut() {
+            super::virtual_output::schedule_virtual_output(
+                virtual_output,
+                output,
+                super::virtual_output::kms_frame_callback,
+            );
         }
     }
 
@@ -861,7 +892,8 @@ impl KmsGuard<'_> {
     }
 
     pub fn all_outputs(&self) -> Vec<Output> {
-        self.drm_devices
+        let mut outputs = self
+            .drm_devices
             .values()
             .flat_map(|device| {
                 device
@@ -877,7 +909,9 @@ impl KmsGuard<'_> {
                     })
                     .map(|(_, output)| output.clone())
             })
-            .collect()
+            .collect::<Vec<_>>();
+        outputs.extend(self.virtual_output.iter().map(|v| v.output.clone()));
+        outputs
     }
 
     pub fn apply_config_for_outputs(

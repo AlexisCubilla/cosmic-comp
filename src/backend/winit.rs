@@ -136,6 +136,9 @@ impl WinitState {
 
     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
         self.screen_filter_state.filter = screen_filter.clone();
+        if let Some(virtual_output) = self.virtual_output.as_mut() {
+            virtual_output.set_screen_filter(screen_filter);
+        }
         Ok(())
     }
 }
