@@ -12,6 +12,7 @@ use tracing::{info, warn};
 pub mod render;
 
 pub mod kms;
+pub mod virtual_output;
 pub mod winit;
 pub mod x11;
 // TODO

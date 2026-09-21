@@ -41,9 +41,12 @@ use super::render::{CursorMode, ScreenFilterStorage, init_shaders};
 pub struct WinitState {
     // The winit backend currently has no notion of multiple windows
     pub backend: WinitGraphicsBackend<GlowRenderer>,
-    output: Output,
+    pub(crate) output: Output,
     damage_tracker: OutputDamageTracker,
-    screen_filter_state: ScreenFilterStorage,
+    pub(crate) screen_filter_state: ScreenFilterStorage,
+    // Software-only virtual output (prototype, see `super::virtual_output`).
+    // `None` unless `COSMIC_VIRTUAL_OUTPUT` is set: zero behavior change.
+    pub(crate) virtual_output: Option<super::virtual_output::VirtualOutputState>,
 }
 
 impl WinitState {
@@ -104,7 +107,11 @@ impl WinitState {
     }
 
     pub fn all_outputs(&self) -> Vec<Output> {
-        vec![self.output.clone()]
+        let mut outputs = vec![self.output.clone()];
+        if let Some(virtual_output) = &self.virtual_output {
+            outputs.push(virtual_output.output.clone());
+        }
+        outputs
     }
 
     pub fn apply_config_for_outputs(&mut self, test_only: bool) -> Result<(), anyhow::Error> {
@@ -205,6 +212,12 @@ pub fn init_backend(
                 }
                 PumpStatus::Exit(_) => {
                     let output = state.backend.winit().output.clone();
+                    // Tear down the virtual output first so its content migrates
+                    // to the winit output through the normal removal path.
+                    state
+                        .backend
+                        .winit()
+                        .destroy_virtual_output(&mut state.common);
                     state.common.remove_output(&output);
                     if let Some(token) = token.take() {
                         event_loop_handle.remove(token);
@@ -220,6 +233,7 @@ pub fn init_backend(
         output: output.clone(),
         damage_tracker: OutputDamageTracker::from_output(&output),
         screen_filter_state: ScreenFilterStorage::default(),
+        virtual_output: None,
     });
 
     state
@@ -241,6 +255,15 @@ pub fn init_backend(
             error!("Unrecoverable output config error: {}", err);
         }
         state.common.refresh();
+    }
+
+    // Software-only virtual output prototype (no-op unless COSMIC_VIRTUAL_OUTPUT is set).
+    if let Err(err) = state
+        .backend
+        .winit()
+        .maybe_create_virtual_output(&mut state.common)
+    {
+        error!("Failed to create virtual output: {err:?}");
     }
 
     if state.common.with_xwayland {

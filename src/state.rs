@@ -389,9 +389,12 @@ impl BackendData {
 
     pub fn schedule_render(&mut self, output: &Output) {
         match self {
-            BackendData::Winit(_) => {} // We cannot do this on the winit backend.
-            // Winit has a very strict render-loop and skipping frames breaks atleast the wayland winit-backend.
-            // Swapping with damage (which should be empty on these frames) is likely good enough anyway.
+            // We cannot do this on the winit window itself: it has a very strict
+            // render-loop and skipping frames breaks atleast the wayland winit-backend.
+            // Swapping with damage (which should be empty on these frames) is likely
+            // good enough anyway. Software-only virtual outputs are frame-timer
+            // driven on demand instead (see `backend::virtual_output`).
+            BackendData::Winit(state) => state.schedule_virtual_render(output),
             BackendData::X11(state) => state.schedule_render(output),
             BackendData::Kms(state) => state.schedule_render(output),
             _ => unreachable!("No backend was initialized"),
