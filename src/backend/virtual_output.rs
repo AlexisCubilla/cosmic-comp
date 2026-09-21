@@ -275,8 +275,11 @@ impl WinitState {
         let buffer_size = mode.size.to_logical(1).to_buffer(1, Transform::Normal);
 
         // Reuse one renderbuffer across frames; re-allocate on size/context change
-        // (same pattern as screencopy sessions). Age 0 => always full redraw, which
-        // is correct without any buffer-age bookkeeping.
+        // (same pattern as screencopy sessions). Buffer age follows the same rule:
+        // 0 on (re)allocation (full redraw), otherwise 1, because consecutive
+        // renders into our own persistent buffer are exactly one frame apart.
+        // A constant age of 0 would report full damage on *every* render and turn
+        // the on-demand timer into a 60 Hz busy loop, so never do that.
         let context_id = renderer.glow_renderer().context_id();
         let reallocate = virtual_output
             .framebuffer
@@ -299,7 +302,7 @@ impl WinitState {
             renderer,
             &mut fb,
             &mut virtual_output.damage_tracker,
-            0,
+            if reallocate { 0 } else { 1 },
             &common.shell,
             common.clock.now(),
             &output,
@@ -332,7 +335,10 @@ impl WinitState {
             // Content is still changing (video, animation, cursor): keep the clock running.
             self.schedule_virtual_render(&output);
         } else {
-            tracing::trace!("virtual output frame had no damage, timer parked");
+            // Parked: logged at DEBUG (not TRACE) because upstream pins tracing
+            // `max_level_debug`, which statically compiles out `trace!` call sites.
+            // This fires once per idle transition, never per frame.
+            debug!("virtual output frame had no damage, timer parked");
         }
         Ok(())
     }
