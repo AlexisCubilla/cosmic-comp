@@ -32,8 +32,8 @@ use smithay::{
     backend::{
         allocator::{Fourcc, dmabuf::Dmabuf},
         renderer::{
-            Bind, Blit, BufferType, ContextId, ExportMem, Offscreen, Renderer, RendererSuper,
-            TextureFilter, buffer_dimensions, buffer_type,
+            Bind, Blit, BufferType, ContextId, ExportMem, Frame as _, Offscreen, Renderer,
+            RendererSuper, TextureFilter, buffer_dimensions, buffer_type,
             damage::{OutputDamageTracker, RenderOutputResult},
             element::RenderElement,
             gles::{GlesRenderbuffer, GlesTexture},
@@ -50,7 +50,9 @@ use smithay::{
     },
     utils::{Rectangle, Size, Transform},
     wayland::{
-        dmabuf::get_dmabuf, image_copy_capture::CaptureFailureReason, presentation::Refresh,
+        dmabuf::get_dmabuf,
+        image_copy_capture::{CaptureFailureReason, Frame as ImageCopyFrame, SessionRef},
+        presentation::Refresh,
     },
 };
 use tracing::{debug, error, info, warn};
@@ -358,10 +360,66 @@ impl VirtualOutputState {
 /// Generic over the renderer so both backends share this body: Smithay provides
 /// blanket `Bind`/`Offscreen`/`ExportMem` impls for `MultiRenderer`, and the
 /// element types have blanket `RenderElement` impls.
+/// Render the virtual output and hand the result to whoever is capturing it.
+///
+/// The cursor is a per-session option in `ext-image-copy-capture-v1`, and a
+/// software output composites it itself: sessions that ask for cursors and
+/// sessions that do not therefore need different renders. The common case (all
+/// sessions agreeing, or nobody capturing) costs exactly one pass.
 fn render_virtual_frame<R>(
     renderer: &mut R,
     virt: &mut VirtualOutputState,
     common: &mut Common,
+) -> Result<bool>
+where
+    R: AsGlowRenderer + Bind<GlesRenderbuffer> + Bind<Dmabuf> + Blit + ExportMem,
+    R::TextureId: Send + Clone + 'static,
+    <R as RendererSuper>::Error: Send + Sync + 'static,
+    CosmicElement<R>: RenderElement<R>,
+    CosmicMappedRenderElement<R>: RenderElement<R>,
+    WorkspaceRenderElement<R>: RenderElement<R>,
+{
+    let (cursor_frames, plain_frames): (Vec<_>, Vec<_>) = virt
+        .output
+        .take_pending_frames()
+        .into_iter()
+        .partition(|(session, _)| session.draw_cursor());
+
+    // Paint cursors in the first pass when only cursor-painting clients wait, so
+    // the usual single-consumer case never renders twice.
+    let cursors_first = plain_frames.is_empty() && !cursor_frames.is_empty();
+    let (first_mode, first_frames, second_frames) = if cursors_first {
+        (CursorMode::All, cursor_frames, plain_frames)
+    } else {
+        (CursorMode::None, plain_frames, cursor_frames)
+    };
+
+    let had_damage = render_virtual_pass(renderer, virt, common, first_mode, first_frames, true)?;
+
+    if !second_frames.is_empty() {
+        let second_mode = if cursors_first {
+            CursorMode::None
+        } else {
+            CursorMode::All
+        };
+        render_virtual_pass(renderer, virt, common, second_mode, second_frames, false)?;
+    }
+
+    Ok(had_damage)
+}
+
+/// Render the output once and serve `frames` from that render.
+///
+/// `primary` marks the pass that owns the output's bookkeeping (frame callbacks,
+/// presentation feedback, damage that drives the timer); a second pass for the
+/// other cursor preference does none of that and redraws in full.
+fn render_virtual_pass<R>(
+    renderer: &mut R,
+    virt: &mut VirtualOutputState,
+    common: &mut Common,
+    cursor_mode: CursorMode,
+    frames: Vec<(SessionRef, ImageCopyFrame)>,
+    primary: bool,
 ) -> Result<bool>
 where
     R: AsGlowRenderer + Bind<GlesRenderbuffer> + Bind<Dmabuf> + Blit + ExportMem,
@@ -385,7 +443,10 @@ where
     // `LockedBackend::apply_config_for_outputs` calls; the winit arm does not, so
     // there a re-enabled output waits for the next damage that reaches it.
     if !output.is_enabled() {
-        for (_session, frame) in output.take_pending_frames() {
+        // The frames were taken by the caller, so they are failed here rather
+        // than drained from the output: a client capturing an output that gets
+        // disabled mid-stream would otherwise wait forever.
+        for (_session, frame) in frames {
             frame.fail(CaptureFailureReason::Stopped);
         }
         return Ok(false);
@@ -421,11 +482,11 @@ where
         &mut *renderer,
         &mut fb,
         &mut virt.damage_tracker,
-        if reallocate { 0 } else { 1 },
+        if reallocate || !primary { 0 } else { 1 },
         &common.shell,
         common.clock.now(),
         &output,
-        CursorMode::NotDefault,
+        cursor_mode,
         &mut virt.screen_filter,
         &common.event_loop_handle,
     );
@@ -435,6 +496,14 @@ where
         sync,
     } = result?;
     std::mem::drop(fb);
+
+    if !primary {
+        // A second pass repeats the same content with the other cursor setting;
+        // reporting frame callbacks or presentation feedback twice would lie to
+        // clients about how often the output actually turned over.
+        std::mem::drop(states);
+        return Ok(false);
+    }
 
     common.send_frames(&output, None);
     common.update_primary_output(&output, &states);
@@ -472,7 +541,7 @@ where
     let transform = output.current_transform();
     let expected_size = mode.size.to_logical(1).to_buffer(1, Transform::Normal);
     let blit_rect = Rectangle::from_size(Size::from((expected_size.w, expected_size.h)));
-    for (_session, frame) in output.take_pending_frames() {
+    for (_session, frame) in frames {
         let buffer = frame.buffer();
         if buffer_dimensions(&buffer) != Some(expected_size) {
             frame.fail(CaptureFailureReason::BufferConstraints);
@@ -686,31 +755,42 @@ impl WinitState {
         let result = render_virtual_frame(renderer, virt, common);
 
         // `WinitState::render_output` queries `buffer_age()` *before* `bind()`
-        // (`winit.rs`), which is only correct while the winit EGL window surface is
-        // still the current draw surface — upstream relies on the currency left by
-        // the previous frame. Rendering a virtual output offscreen makes the
-        // context current on a renderbuffer instead, so that query fails with
-        // `EGL_BAD_SURFACE`, returns `None` and silently degrades the nested window
-        // to a full repaint after every virtual frame. `Bind` is lazy for
-        // `GlesRenderer` (`gles/mod.rs`: the target only calls
-        // `make_current_with_surface` when a frame starts), so re-binding is not
-        // enough: restore the currency explicitly, here, where we broke it.
+        // (`winit.rs`), which is only correct while the winit EGL window surface
+        // is still the current draw surface - upstream relies on the currency
+        // left by the previous frame. Rendering a virtual output offscreen makes
+        // the context current on a renderbuffer instead, so that query fails with
+        // `EGL_BAD_SURFACE`, returns `None` and silently degrades the nested
+        // window to a full repaint after every virtual frame.
         //
-        // SAFETY: both the surface and the context come from the same
-        // `WinitGraphicsBackend` and neither is moved or destroyed during the call;
-        // the raw pointer only sidesteps holding a shared and a mutable borrow of
-        // that backend at once.
-        let egl_surface: *const _ = self.backend.egl_surface();
-        if let Err(err) = unsafe {
-            self.backend
-                .renderer()
-                .egl_context()
-                .make_current_with_surface(&*egl_surface)
-        } {
-            warn!(
+        // `Bind` is lazy for `GlesRenderer` (the target only calls
+        // `make_current_with_surface` when a frame starts), so re-binding alone
+        // changes nothing: an empty frame is started and finished instead, which
+        // is what makes the window surface current again. Nothing is drawn and
+        // nothing is submitted, so the window content is untouched.
+        let window_size = self.backend.window_size();
+        match self.backend.bind() {
+            Ok((renderer, mut fb)) => {
+                match renderer.render(&mut fb, window_size, Transform::Normal) {
+                    Ok(frame) => {
+                        if let Err(err) = frame.finish() {
+                            warn!(
+                                ?err,
+                                "Failed to restore the winit surface after a virtual frame"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            "Failed to restore the winit surface after a virtual frame"
+                        )
+                    }
+                }
+            }
+            Err(err) => warn!(
                 ?err,
-                "Failed to restore winit surface after a virtual frame"
-            );
+                "Failed to bind the winit surface after a virtual frame"
+            ),
         }
 
         if result? {
