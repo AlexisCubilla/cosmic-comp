@@ -30,10 +30,10 @@ use anyhow::{Context, Result};
 use cosmic_comp_config::output::comp::OutputConfig;
 use smithay::{
     backend::{
-        allocator::Fourcc,
+        allocator::{Fourcc, dmabuf::Dmabuf},
         renderer::{
-            Bind, BufferType, ContextId, ExportMem, Offscreen, Renderer, RendererSuper,
-            buffer_dimensions, buffer_type,
+            Bind, Blit, BufferType, ContextId, ExportMem, Offscreen, Renderer, RendererSuper,
+            TextureFilter, buffer_dimensions, buffer_type,
             damage::{OutputDamageTracker, RenderOutputResult},
             element::RenderElement,
             gles::{GlesRenderbuffer, GlesTexture},
@@ -48,8 +48,10 @@ use smithay::{
         },
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     },
-    utils::Transform,
-    wayland::{image_copy_capture::CaptureFailureReason, presentation::Refresh},
+    utils::{Rectangle, Size, Transform},
+    wayland::{
+        dmabuf::get_dmabuf, image_copy_capture::CaptureFailureReason, presentation::Refresh,
+    },
 };
 use tracing::{debug, error, info, warn};
 
@@ -362,7 +364,7 @@ fn render_virtual_frame<R>(
     common: &mut Common,
 ) -> Result<bool>
 where
-    R: AsGlowRenderer + Bind<GlesRenderbuffer> + ExportMem,
+    R: AsGlowRenderer + Bind<GlesRenderbuffer> + Bind<Dmabuf> + Blit + ExportMem,
     R::TextureId: Send + Clone + 'static,
     <R as RendererSuper>::Error: Send + Sync + 'static,
     CosmicElement<R>: RenderElement<R>,
@@ -455,37 +457,89 @@ where
     }
     std::mem::drop(states);
 
-    // Serve pending image-copy-capture frames by blitting the just-rendered
-    // offscreen buffer into the client's SHM buffer. The output has a fixed
-    // size, so a mismatched client buffer is simply failed (no constraint
-    // tracking needed); dmabuf clients are failed too until direct rendering
-    // into client buffers is implemented (needs per-output element gathering).
+    // Serve pending image-copy-capture frames from the just-rendered offscreen
+    // buffer. Both buffer types clients may bring are supported, the same way a
+    // physical output supports them:
+    //
+    // - dmabuf: import the client's buffer and blit into it on the GPU. This is
+    //   what every consumer that feeds PipeWire negotiates for - a screencast
+    //   portal offers dmabuf formats first - so serving only SHM meant those
+    //   clients found no common format and gave up before asking for a frame.
+    // - SHM: copy the offscreen buffer out through `copy_framebuffer`.
+    //
+    // The output has a fixed size, so a mismatched client buffer is failed
+    // outright (no constraint tracking needed).
     let transform = output.current_transform();
     let expected_size = mode.size.to_logical(1).to_buffer(1, Transform::Normal);
+    let blit_rect = Rectangle::from_size(Size::from((expected_size.w, expected_size.h)));
     for (_session, frame) in output.take_pending_frames() {
         let buffer = frame.buffer();
         if buffer_dimensions(&buffer) != Some(expected_size) {
             frame.fail(CaptureFailureReason::BufferConstraints);
             continue;
         }
-        if !matches!(buffer_type(&buffer), Some(BufferType::Shm)) {
-            warn!("Virtual output capture only supports SHM buffers for now");
-            frame.fail(CaptureFailureReason::Unknown);
-            continue;
-        }
-        // Re-bind our persistent renderbuffer as the blit source. The copy
-        // below is synchronous (memcpy before return), so no referenced
-        // buffers need to be retained.
-        let mut src = renderer.bind(rb).context("bind virtual capture source")?;
-        match submit_buffer(
-            frame,
-            &mut *renderer,
-            Some(&mut src),
-            transform,
-            damage.map(|v| v.as_slice()),
-            sync.clone(),
-            Vec::new(),
-        ) {
+
+        let result = match buffer_type(&buffer) {
+            Some(BufferType::Dma) => {
+                let Ok(mut dmabuf) = get_dmabuf(&buffer).cloned() else {
+                    warn!("Capture buffer claimed to be a dmabuf but is not");
+                    frame.fail(CaptureFailureReason::Unknown);
+                    continue;
+                };
+                let mut dst = match renderer.bind(&mut dmabuf) {
+                    Ok(dst) => dst,
+                    Err(err) => {
+                        warn!(?err, "Failed to import a capture dmabuf");
+                        frame.fail(CaptureFailureReason::Unknown);
+                        continue;
+                    }
+                };
+                let src = renderer.bind(rb).context("bind virtual capture source")?;
+                if let Err(err) =
+                    renderer.blit(&src, &mut dst, blit_rect, blit_rect, TextureFilter::Linear)
+                {
+                    warn!(?err, "Virtual output capture blit to dmabuf failed");
+                    frame.fail(CaptureFailureReason::Unknown);
+                    continue;
+                }
+                std::mem::drop(src);
+                std::mem::drop(dst);
+                submit_buffer(
+                    frame,
+                    &mut *renderer,
+                    None,
+                    transform,
+                    damage.map(|v| v.as_slice()),
+                    sync.clone(),
+                    Vec::new(),
+                )
+            }
+            Some(BufferType::Shm) => {
+                // Re-bind our persistent renderbuffer as the copy source. The
+                // copy is synchronous (memcpy before return), so no referenced
+                // buffers need to be retained.
+                let mut src = renderer.bind(rb).context("bind virtual capture source")?;
+                submit_buffer(
+                    frame,
+                    &mut *renderer,
+                    Some(&mut src),
+                    transform,
+                    damage.map(|v| v.as_slice()),
+                    sync.clone(),
+                    Vec::new(),
+                )
+            }
+            other => {
+                warn!(
+                    ?other,
+                    "Unsupported capture buffer type for a virtual output"
+                );
+                frame.fail(CaptureFailureReason::Unknown);
+                continue;
+            }
+        };
+
+        match result {
             Ok(Some(data)) => data.send_success_when_ready(
                 transform,
                 &common.event_loop_handle,
